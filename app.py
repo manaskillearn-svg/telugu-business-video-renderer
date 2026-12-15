@@ -1,120 +1,280 @@
-import os, re, uuid, subprocess
+import os
+import re
+import uuid
+import math
+import subprocess
 from pathlib import Path
 from typing import Optional, List
+from urllib.parse import urlparse
+
 import requests
 from gtts import gTTS
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel, HttpUrl, Field
 
 OUT = Path(os.getenv("OUTPUT_DIR", "/app/videos"))
 OUT.mkdir(parents=True, exist_ok=True)
 KEY = os.getenv("RENDERER_API_KEY", "")
 BASE = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
-app = FastAPI(title="Telugu Business Video Renderer")
+FONT = os.getenv("FONT_FILE", "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf")
+FONT_LATIN = os.getenv("FONT_LATIN_FILE", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf")
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_SCENES = 8
+
+app = FastAPI(title="Telugu Business Video Renderer", version="2.0.0")
+
+
+class Scene(BaseModel):
+    photo_url: HttpUrl
+    headline: str = ""
+    subtext: str = ""
+    duration_seconds: int = Field(default=5, ge=2, le=12)
+
+
+class Subtitle(BaseModel):
+    start_seconds: float = Field(ge=0)
+    end_seconds: float = Field(gt=0)
+    text: str
 
 
 class Job(BaseModel):
+    # Backward-compatible fields used by the first n8n workflow.
     business_name: str
     business_category: str = ""
     voiceover_text: str
-    photo_url: HttpUrl
-    logo_url: Optional[str] = ""
-    caption: Optional[str] = ""
+    photo_url: Optional[HttpUrl] = None
+
+    # V2: send 3–8 scenes, each with its own real business photo.
+    scenes: List[Scene] = []
+    logo_url: Optional[HttpUrl] = None
+    brand_color: str = "#F59E0B"
+    text_color: str = "#FFFFFF"
+    offer_text: str = ""
+    phone_number: str = ""
+    whatsapp_number: str = ""
+    address: str = ""
+    instagram_handle: str = ""
+    caption: str = ""
     on_screen_text: List[str] = []
-    visual_direction: str = ""
-    format: str = "instagram_reel"
-    aspect_ratio: str = "9:16"
-    duration_target_seconds: int = 30
+    subtitles: List[Subtitle] = []
+    duration_target_seconds: int = Field(default=25, ge=8, le=60)
     language: str = "te"
 
 
 def run(args):
     p = subprocess.run(args, capture_output=True, text=True)
     if p.returncode:
-        raise RuntimeError(p.stderr[-2500:])
+        raise RuntimeError((p.stderr or p.stdout)[-3500:])
+
+
+def safe_text(value: str, limit: int = 100) -> str:
+    value = (value or "").replace("\n", " ").replace("\r", " ").strip()
+    return value[:limit]
+
+
+def ff_escape(value: str) -> str:
+    # Escape text for FFmpeg drawtext.
+    return (value.replace("\\", r"\\")
+                 .replace(":", r"\:")
+                 .replace("'", r"\'")
+                 .replace("%", r"\%")
+                 .replace(",", r"\,")
+                 .replace("[", r"\[")
+                 .replace("]", r"\]"))
+
+
+def valid_color(value: str, fallback: str) -> str:
+    return value if re.fullmatch(r"#[0-9A-Fa-f]{6}", value or "") else fallback
+
+
+def download_image(url: str, path: Path):
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError("Photo/logo URLs must use HTTPS")
+    response = requests.get(url, timeout=45, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    content_type = response.headers.get("content-type", "").lower()
+    if not content_type.startswith("image/"):
+        raise ValueError("Photo URL did not return an image")
+    if len(response.content) > MAX_IMAGE_BYTES:
+        raise ValueError("Image exceeds 15 MB")
+    path.write_bytes(response.content)
+
+
+def srt_time(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000)))
+    h, rem = divmod(ms, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+
+def write_srt(items: List[Subtitle], path: Path, total_duration: float):
+    lines = []
+    for i, item in enumerate(items, 1):
+        start = min(float(item.start_seconds), total_duration)
+        end = min(float(item.end_seconds), total_duration)
+        if end <= start:
+            continue
+        lines += [str(i), f"{srt_time(start)} --> {srt_time(end)}", safe_text(item.text, 180), ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def make_scene_clip(image_path: Path, clip_path: Path, scene: Scene,
+                    index: int, total: int, brand: str, text_color: str,
+                    business_name: str, category: str, logo_path: Optional[Path],
+                    final_cta: str):
+    duration = int(scene.duration_seconds)
+    headline = ff_escape(safe_text(scene.headline or business_name, 70))
+    subtext = ff_escape(safe_text(scene.subtext or category, 90))
+    # Slow zoom gives a still photo subtle motion. Alternating direction avoids identical movement.
+    zoom = "min(zoom+0.0008,1.12)" if index % 2 == 0 else "if(eq(on,1),1.12,max(zoom-0.0008,1.0))"
+    accent = "0x" + brand.lstrip("#") + "@0.95"
+    filters = [
+        "scale=1200:2134:force_original_aspect_ratio=increase",
+        "crop=1080:1920",
+        f"zoompan=z='{zoom}':d={duration*25}:s=1080x1920:fps=25",
+        f"drawbox=x=0:y=0:w=iw:h=18:color={accent}:t=fill",
+        "drawbox=x=0:y=0:w=iw:h=420:color=black@0.48:t=fill",
+        f"drawtext=fontfile={FONT_LATIN}:text='{ff_escape(business_name[:48])}':fontcolor={text_color}:fontsize=48:x=(w-text_w)/2:y=65:borderw=2:bordercolor=black@0.6",
+        f"drawtext=fontfile={FONT}:text='{headline}':fontcolor={text_color}:fontsize=48:x=(w-text_w)/2:y=165:box=1:boxcolor=black@0.25:boxborderw=14",
+    ]
+    if subtext:
+        filters.append(
+            f"drawtext=fontfile={FONT}:text='{subtext}':fontcolor={text_color}:fontsize=34:x=(w-text_w)/2:y=285:borderw=2:bordercolor=black@0.5"
+        )
+    if index == total - 1 and final_cta:
+        cta = ff_escape(safe_text(final_cta, 160))
+        filters += [
+            "drawbox=x=35:y=1450:w=1010:h=360:color=black@0.62:t=fill",
+            f"drawbox=x=35:y=1450:w=12:h=360:color={accent}:t=fill",
+            f"drawtext=fontfile={FONT}:text='{cta}':fontcolor={text_color}:fontsize=34:x=75:y=1515:line_spacing=18:borderw=1:bordercolor=black"
+        ]
+    filters.append("format=yuv420p")
+    run([
+        "ffmpeg", "-y", "-loop", "1", "-i", str(image_path),
+        "-vf", ",".join(filters), "-t", str(duration),
+        "-r", "25", "-an", "-c:v", "libx264", "-preset", "veryfast",
+        "-pix_fmt", "yuv420p", str(clip_path)
+    ])
 
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "telugu-business-video-renderer"}
+    return {"ok": True, "service": "telugu-business-video-renderer", "version": "2.0.0"}
 
 
 @app.get("/videos/{name}")
 def video(name: str):
     if not re.fullmatch(r"[a-f0-9]{32}\.mp4", name):
         raise HTTPException(404)
-    p = OUT / name
-    if not p.exists():
+    path = OUT / name
+    if not path.exists():
         raise HTTPException(404)
-    return FileResponse(p, media_type="video/mp4")
+    return FileResponse(path, media_type="video/mp4", filename=name)
 
 
 @app.post("/render")
-async def render(j: Job, x_renderer_key: str = Header(default="")):
+async def render(job: Job, x_renderer_key: str = Header(default="")):
     if not KEY:
         raise HTTPException(503, "Set RENDERER_API_KEY on Railway")
     if x_renderer_key != KEY:
         raise HTTPException(401, "Invalid renderer API key")
     if not BASE:
         raise HTTPException(503, "Set PUBLIC_BASE_URL to this service's public Railway URL")
-    if not j.voiceover_text.strip():
-        raise HTTPException(400, "voiceover_text required")
+    if not job.voiceover_text.strip():
+        raise HTTPException(400, "voiceover_text is required")
+
+    scenes = job.scenes[:MAX_SCENES]
+    if not scenes:
+        if not job.photo_url:
+            raise HTTPException(400, "Provide either scenes[] or photo_url")
+        # Old n8n payload remains valid. Upgrade to scenes[] for genuinely different visuals.
+        scenes = [Scene(photo_url=job.photo_url, headline=job.business_name,
+                        subtext=job.business_category, duration_seconds=job.duration_target_seconds)]
+    if len(scenes) > MAX_SCENES:
+        raise HTTPException(400, "Maximum 8 scenes")
 
     ident = uuid.uuid4().hex
-    img = OUT / (ident + ".jpg")
-    aud = OUT / (ident + ".mp3")
-    mp4 = OUT / (ident + ".mp4")
+    work = OUT / ident
+    work.mkdir(parents=True, exist_ok=True)
+    final_video = OUT / f"{ident}.mp4"
+    audio = work / "voice.mp3"
+    concat_file = work / "concat.txt"
+    srt_file = work / "captions.srt"
+    brand = valid_color(job.brand_color, "#F59E0B")
+    text_color = valid_color(job.text_color, "#FFFFFF")
+    total_duration = float(sum(s.duration_seconds for s in scenes))
 
     try:
-        r = requests.get(
-            str(j.photo_url),
-            timeout=45,
-            headers={"User-Agent": "Mozilla/5.0"},
+        # Fetch all assets supplied by the business. URLs must be public HTTPS image URLs.
+        clips = []
+        for i, scene in enumerate(scenes):
+            image_path = work / f"scene_{i}.jpg"
+            clip_path = work / f"clip_{i}.mp4"
+            download_image(str(scene.photo_url), image_path)
+            make_scene_clip(
+                image_path, clip_path, scene, i, len(scenes), brand, text_color,
+                safe_text(job.business_name, 48), safe_text(job.business_category, 40), None,
+                "  |  ".join(x for x in [
+                    job.offer_text, job.phone_number,
+                    ("WhatsApp: " + job.whatsapp_number) if job.whatsapp_number else "",
+                    job.address,
+                    ("Instagram: " + job.instagram_handle) if job.instagram_handle else ""
+                ] if x)
+            )
+            clips.append(clip_path)
+
+        gTTS(text=job.voiceover_text, lang="te").save(str(audio))
+        concat_file.write_text(
+            "".join(f"file '{p.as_posix()}'\n" for p in clips), encoding="utf-8"
         )
-        r.raise_for_status()
-        if len(r.content) > 15 * 1024 * 1024:
-            raise ValueError("Photo exceeds 15 MB")
-        img.write_bytes(r.content)
+        run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
+             "-c", "copy", str(work / "slideshow.mp4")])
 
-        # Google Translate TTS through gTTS; language code "te" is Telugu.
-        gTTS(text=j.voiceover_text, lang="te").save(str(aud))
+        # Optional business logo is placed on the finished video as a small corner mark.
+        slideshow = work / "slideshow.mp4"
+        if job.logo_url:
+            logo = work / "logo.png"
+            download_image(str(job.logo_url), logo)
+            with_logo = work / "with_logo.mp4"
+            run(["ffmpeg", "-y", "-i", str(slideshow), "-i", str(logo),
+                 "-filter_complex",
+                 "[1:v]scale=180:-1[logo];[0:v][logo]overlay=W-w-55:55:format=auto",
+                 "-c:v", "libx264", "-preset", "veryfast", "-c:a", "copy", str(with_logo)])
+            slideshow = with_logo
 
-        name = re.sub(r"[^\w -]", "", j.business_name)[:45].replace(":", " ")
-        cat = re.sub(r"[^\w -]", "", j.business_category)[:35].replace(":", " ")
-
-        vf = (
-            "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-            "drawbox=x=0:y=0:w=iw:h=300:color=black@0.55:t=fill,"
-            f"drawtext=fontfile=/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf:text='{name}':fontcolor=white:fontsize=58:x=(w-text_w)/2:y=75:borderw=2:bordercolor=black,"
-            f"drawtext=fontfile=/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf:text='{cat}':fontcolor=white:fontsize=34:x=(w-text_w)/2:y=180:borderw=2:bordercolor=black,"
-            "format=yuv420p"
-        )
-
-        run([
-            "ffmpeg", "-y",
-            "-loop", "1", "-i", str(img),
-            "-i", str(aud),
-            "-vf", vf,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-tune", "stillimage",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-shortest",
-            "-movflags", "+faststart",
-            str(mp4),
-        ])
+        # User/AI can provide properly timed Telugu subtitle segments.
+        inputs = ["-i", str(slideshow), "-i", str(audio)]
+        if job.subtitles:
+            write_srt(job.subtitles, srt_file, total_duration)
+            subtitle_filter = (
+                f"subtitles={srt_file.as_posix()}:force_style="
+                "'FontName=Noto Sans Telugu,FontSize=22,PrimaryColour=&H00FFFFFF,"
+                "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=180'"
+            )
+            vf = ["-vf", subtitle_filter]
+        else:
+            vf = []
+        run(["ffmpeg", "-y", *inputs, *vf, "-map", "0:v:0", "-map", "1:a:0",
+             "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac",
+             "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(final_video)])
 
         return {
             "ok": True,
             "render_id": ident,
             "video_url": f"{BASE}/videos/{ident}.mp4",
+            "duration_target_seconds": int(total_duration),
+            "scene_count": len(scenes),
+            "captions_added": bool(job.subtitles),
+            "logo_added": bool(job.logo_url),
+            "note": "For different visuals, send 3–8 scene objects with each business photo URL."
         }
-
-    except Exception as e:
-        mp4.unlink(missing_ok=True)
-        raise HTTPException(500, f"Render failed: {e}")
+    except Exception as exc:
+        final_video.unlink(missing_ok=True)
+        raise HTTPException(500, f"Render failed: {str(exc)}")
     finally:
-        img.unlink(missing_ok=True)
-        aud.unlink(missing_ok=True)
+        for path in work.glob("*"):
+            path.unlink(missing_ok=True)
+        work.rmdir()
