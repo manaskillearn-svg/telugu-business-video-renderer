@@ -45,7 +45,7 @@ def find_font(telugu=True):
 FONT = find_font(True)
 FONT_LATIN = find_font(False)
 
-app = FastAPI(title="Telugu Business Video Renderer", version="2.1.0")
+app = FastAPI(title="Telugu Business Video Renderer", version="2.2.0")
 
 class Scene(BaseModel):
     photo_url: HttpUrl
@@ -102,6 +102,38 @@ def ff_escape(value: str) -> str:
 def font_escape(path: str) -> str:
     return path.replace("\\", r"\\").replace(":", r"\:")
 
+def contains_telugu(value: str) -> bool:
+    return any("\u0C00" <= ch <= "\u0C7F" for ch in (value or ""))
+
+def cta_lines(job: "Job") -> list[str]:
+    # Separate each contact item so it never runs off the edge of the frame.
+    raw = [
+        job.offer_text,
+        ("Phone: " + job.phone_number) if job.phone_number else "",
+        ("WhatsApp: " + job.whatsapp_number) if job.whatsapp_number else "",
+        job.address,
+        ("Instagram: " + job.instagram_handle) if job.instagram_handle else "",
+    ]
+    lines = []
+    for item in raw:
+        item = safe_text(item, 90)
+        if not item:
+            continue
+        # A conservative character limit keeps Telugu and Latin text inside 1080px.
+        limit = 34 if contains_telugu(item) else 42
+        words = item.split()
+        current = ""
+        for word in words:
+            candidate = (current + " " + word).strip()
+            if len(candidate) > limit and current:
+                lines.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+    return lines[:5]
+
 def valid_color(value: str, fallback: str) -> str:
     return value if re.fullmatch(r"#[0-9A-Fa-f]{6}", value or "") else fallback
 
@@ -153,18 +185,31 @@ def make_scene_clip(image_path: Path, clip_path: Path, scene: Scene,
         f"zoompan=z='{zoom}':d={duration*25}:s=1080x1920:fps=25",
         f"drawbox=x=0:y=0:w=iw:h=18:color={accent}:t=fill",
         "drawbox=x=0:y=0:w=iw:h=420:color=black@0.48:t=fill",
-        drawtext(FONT_LATIN, business_name[:48], text_color, 48, "(w-text_w)/2", "65", "borderw=2:bordercolor=black@0.6"),
-        drawtext(FONT, headline, text_color, 48, "(w-text_w)/2", "165", "box=1:boxcolor=black@0.25:boxborderw=14"),
+        drawtext(FONT_LATIN, business_name[:42], text_color, 40, "(w-text_w)/2", "72", "borderw=2:bordercolor=black@0.6"),
+        drawtext(FONT, headline, text_color, 40, "(w-text_w)/2", "175", "box=1:boxcolor=black@0.25:boxborderw=14"),
     ]
     if subtext:
-        filters.append(drawtext(FONT, subtext, text_color, 34, "(w-text_w)/2", "285", "borderw=2:bordercolor=black@0.5"))
+        filters.append(drawtext(FONT, subtext, text_color, 29, "(w-text_w)/2", "285", "borderw=2:bordercolor=black@0.5"))
     if index == total - 1 and final_cta:
-        cta = safe_text(final_cta, 160)
+        # Keep the CTA inside a dedicated footer card; render each line separately.
         filters += [
-            "drawbox=x=35:y=1450:w=1010:h=360:color=black@0.72:t=fill",
-            f"drawbox=x=35:y=1450:w=12:h=360:color={accent}:t=fill",
-            drawtext(FONT, cta, text_color, 34, "75", "1515", "line_spacing=18:borderw=1:bordercolor=black")
+            "drawbox=x=35:y=1430:w=1010:h=440:color=black@0.78:t=fill",
+            f"drawbox=x=35:y=1430:w=12:h=440:color={accent}:t=fill",
         ]
+        # final_cta is built from business contact fields. Split at separators,
+        # then select the correct font for each script (Telugu or Latin).
+        footer_items = [safe_text(part, 90) for part in final_cta.split("  |  ") if safe_text(part, 90)]
+        y = 1485
+        for item in footer_items[:5]:
+            use_telugu_font = contains_telugu(item)
+            footer_font = FONT if use_telugu_font else FONT_LATIN
+            footer_size = 27 if use_telugu_font else 29
+            filters.append(drawtext(
+                footer_font, item, text_color, footer_size,
+                "(w-text_w)/2", str(y),
+                "borderw=1:bordercolor=black@0.7"
+            ))
+            y += 68
     filters.append("format=yuv420p")
     run(["ffmpeg", "-y", "-loop", "1", "-i", str(image_path),
          "-vf", ",".join(filters), "-t", str(duration), "-r", "25",
@@ -174,7 +219,7 @@ def make_scene_clip(image_path: Path, clip_path: Path, scene: Scene,
 @app.get("/health")
 def health():
     return {"ok": True, "service": "telugu-business-video-renderer",
-            "version": "2.1.0", "telugu_font": Path(FONT).name}
+            "version": "2.2.0", "telugu_font": Path(FONT).name}
 
 @app.get("/videos/{name}")
 def video(name: str):
@@ -255,7 +300,7 @@ async def render(job: Job, x_renderer_key: str = Header(default="")):
                 "video_url": f"{BASE}/videos/{ident}.mp4",
                 "duration_target_seconds": int(total_duration),
                 "scene_count": len(scenes), "captions_added": bool(job.subtitles),
-                "logo_added": bool(job.logo_url), "version": "2.1.0"}
+                "logo_added": bool(job.logo_url), "version": "2.2.0"}
     except Exception as exc:
         final_video.unlink(missing_ok=True)
         raise HTTPException(500, f"Render failed: {str(exc)}")
